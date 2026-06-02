@@ -3,8 +3,10 @@ import { EditorView, type PluginValue, ViewUpdate } from "@codemirror/view";
 import {
     LoroDoc,
     type LoroEventBatch,
+    type LoroEvent,
     LoroText,
     type Subscription,
+    type TextDiff,
 } from "loro-crdt";
 
 export const loroSyncAnnotation = Annotation.define();
@@ -37,55 +39,80 @@ export class LoroSyncPluginValue implements PluginValue {
         });
     }
 
+    private dispatchFullReplace() {
+        const nextText = this.getTextFromDoc(this.doc).toString();
+        if (this.view.state.doc.toString() === nextText) {
+            return;
+        }
+        this.view.dispatch({
+            changes: [
+                {
+                    from: 0,
+                    to: this.view.state.doc.length,
+                    insert: nextText,
+                },
+            ],
+            annotations: [loroSyncAnnotation.of(this)],
+        });
+    }
+
     onRemoteUpdate = (e: LoroEventBatch) => {
         if (e.by === "local") {
             return;
         }
         if (e.by === "checkout") {
             // TODO: better handle checkout
-            this.view.dispatch({
-                changes: [
-                    {
-                        from: 0,
-                        to: this.view.state.doc.length,
-                        insert: this.getTextFromDoc(this.doc).toString(),
-                    },
-                ],
-                annotations: [loroSyncAnnotation.of(this)],
-            });
+            this.dispatchFullReplace();
             return;
         }
         if (e.by === "import") {
+            const text = this.getTextFromDoc(this.doc);
+            const textEvents: Array<LoroEvent & { diff: TextDiff }> = [];
+            for (const event of e.events) {
+                if (event.diff.type === "text" && event.target === text.id) {
+                    textEvents.push(event as LoroEvent & { diff: TextDiff });
+                }
+            }
+
+            // Complex import batches are safer to reconcile by final state.
+            if (textEvents.length !== 1) {
+                this.dispatchFullReplace();
+                return;
+            }
+
+            const textDiff = textEvents[0].diff.diff;
             let changes: ChangeSpec[] = [];
             let pos = 0;
-            for (let { diff, target } of e.events) {
-                const text = this.getTextFromDoc(this.doc);
-                // Skip if the event is not a text event
-                if (diff.type !== "text") return;
-                // Skip if the event is not for the current document
-                if (target !== text.id) return;
-                const textDiff = diff.diff;
-                for (const delta of textDiff) {
-                    if (delta.insert) {
-                        changes.push({
-                            from: pos,
-                            to: pos,
-                            insert: delta.insert,
-                        });
-                    } else if (delta.delete) {
-                        changes.push({
-                            from: pos,
-                            to: pos + delta.delete,
-                        });
-                        pos += delta.delete;
-                    } else if (delta.retain != null) {
-                        pos += delta.retain;
-                    }
+            for (const delta of textDiff) {
+                if (delta.insert) {
+                    changes.push({
+                        from: pos,
+                        to: pos,
+                        insert: delta.insert,
+                    });
+                } else if (delta.delete) {
+                    changes.push({
+                        from: pos,
+                        to: pos + delta.delete,
+                    });
+                    pos += delta.delete;
+                } else if (delta.retain != null) {
+                    pos += delta.retain;
                 }
-                this.view.dispatch({
-                    changes,
-                    annotations: [loroSyncAnnotation.of(this)],
-                });
+            }
+
+            if (changes.length === 0) {
+                return;
+            }
+
+            this.view.dispatch({
+                changes,
+                annotations: [loroSyncAnnotation.of(this)],
+            });
+
+            // Keep CM text converged with Loro text even if delta translation misses edge cases.
+            if (this.view.state.doc.toString() !== text.toString()) {
+                this.dispatchFullReplace();
             }
         }
     };
